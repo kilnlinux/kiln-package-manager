@@ -7,7 +7,7 @@
 //! LC_ALL=C keeps output parseable regardless of the user's locale.
 
 use crate::error::{Error, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
 use std::process::{Command, Stdio};
 
@@ -122,6 +122,55 @@ pub fn check_deps() -> Result<Vec<String>> {
     Ok(lines(&out).chain(lines(&err)).collect())
 }
 
+/// "Required By" of each installed package (`pacman -Qi`). pacman computes
+/// it including provides; packages with none map to an empty list.
+pub fn required_by(pkgs: &[String]) -> Result<HashMap<String, Vec<String>>> {
+    if pkgs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut args = vec!["-Qi", "--"];
+    args.extend(pkgs.iter().map(String::as_str));
+    let (code, out, err) = capture(&args, &[])?;
+    if code != 0 {
+        return crate::fail!("pacman -Qi failed: {}", err.trim());
+    }
+    Ok(parse_required_by(&out))
+}
+
+fn parse_required_by(out: &str) -> HashMap<String, Vec<String>> {
+    let mut map = HashMap::new();
+    let mut name = None;
+    for line in out.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "Name" => name = Some(value.trim().to_string()),
+            "Required By" => {
+                if let Some(n) = name.take() {
+                    let req = value.split_whitespace().filter(|r| *r != "None");
+                    map.insert(n, req.map(String::from).collect());
+                }
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+/// Mark packages as installed as dependencies (`pacman -D --asdeps`), so
+/// `pacman -Qdt` lists them once nothing requires them anymore.
+pub fn mark_as_deps(pkgs: &[String]) -> Result<()> {
+    if pkgs.is_empty() {
+        return Ok(());
+    }
+    let (code, _, err) = capture(&["-D", "--asdeps", "--"], pkgs)?;
+    if code != 0 {
+        return crate::fail!("pacman -D --asdeps failed: {}", err.trim());
+    }
+    Ok(())
+}
+
 /// Effective UID == 0. Read from /proc to avoid a libc dependency for one call.
 pub fn is_root() -> bool {
     std::fs::read_to_string("/proc/self/status")
@@ -177,6 +226,15 @@ pub fn remove(pkgs: &[String], yes: bool) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_required_by() {
+        let out = "Name            : gdb\nVersion         : 1\nRequired By     : debugedit  other\n\n\
+                   Name            : git\nRequired By     : None\nOptional For    : x\n";
+        let m = parse_required_by(out);
+        assert_eq!(m["gdb"], vec!["debugedit", "other"]);
+        assert!(m["git"].is_empty());
+    }
 
     #[test]
     fn purge_does_not_recursively_remove_dependencies() {

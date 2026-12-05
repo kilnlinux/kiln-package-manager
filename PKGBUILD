@@ -7,7 +7,10 @@ arch=('x86_64')
 url='https://github.com/kilnlinux/kiln-package-manager'
 license=('MIT')
 # Refuse updates on systems older than the libraries used to build this binary.
-depends=('pacman' "glibc>=$(pacman -Q glibc | cut -d' ' -f2)" "gcc-libs>=$(pacman -Q gcc-libs | cut -d' ' -f2)")
+# Upstream version only (2.44, not 2.44+r78-1): Arch-based build hosts such as
+# CachyOS carry later snapshots of the same release, which Arch doesn't have.
+_upstream() { pacman -Q "$1" | cut -d' ' -f2 | cut -d+ -f1 | cut -d- -f1; }
+depends=('pacman' "glibc>=$(_upstream glibc)" "gcc-libs>=$(_upstream gcc-libs)")
 makedepends=('rust')
 options=('!debug')
 # Keep makepkg's cleanbuild directory separate from Cargo's tracked src/.
