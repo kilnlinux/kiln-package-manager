@@ -2,7 +2,7 @@
 //! No I/O here, so every rule is unit-tested.
 
 use crate::state::State;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Default, PartialEq)]
 pub struct ApplyPlan {
@@ -43,6 +43,50 @@ pub struct RemovePlan {
     pub shared: Vec<String>,
     /// Kiln-managed, but already gone from the system.
     pub gone: Vec<String>,
+}
+
+/// Split removal candidates into those pacman can remove and those a package
+/// that stays installed still requires. `required_by` maps each candidate to
+/// what `pacman -Qi` lists under "Required By". Repeats until stable: keeping
+/// one package can make the packages it requires stay too.
+///
+/// Example: `gdb` is in a profile, but `debugedit` (pulled in by
+/// `base-devel`) requires it. `pacman -R base-devel gdb` would refuse the
+/// whole transaction; this keeps `gdb` and removes the rest.
+pub fn still_required(
+    remove: &[String],
+    required_by: &HashMap<String, Vec<String>>,
+) -> (Vec<String>, Vec<(String, Vec<String>)>) {
+    let mut going: HashSet<&String> = remove.iter().collect();
+    let mut kept = Vec::new();
+    loop {
+        let before = kept.len();
+        for pkg in remove {
+            if !going.contains(pkg) {
+                continue;
+            }
+            let staying: Vec<String> = required_by
+                .get(pkg)
+                .into_iter()
+                .flatten()
+                .filter(|r| !going.contains(r))
+                .cloned()
+                .collect();
+            if !staying.is_empty() {
+                going.remove(pkg);
+                kept.push((pkg.clone(), staying));
+            }
+        }
+        if kept.len() == before {
+            break;
+        }
+    }
+    let going = remove
+        .iter()
+        .filter(|p| going.contains(p))
+        .cloned()
+        .collect();
+    (going, kept)
 }
 
 /// Which `candidates` (packages Kiln recorded for `profile`) may be uninstalled:
@@ -131,6 +175,41 @@ mod tests {
         assert_eq!(plan.remove, v(&["x"]));
         assert_eq!(plan.shared, v(&["y", "z"]));
         assert_eq!(plan.gone, v(&["w"]));
+    }
+
+    #[test]
+    fn still_required_keeps_what_staying_packages_need() {
+        let req = HashMap::from([
+            ("gdb".to_string(), v(&["debugedit"])),
+            ("base-devel".to_string(), v(&[])),
+            ("git".to_string(), v(&[])),
+        ]);
+        let (going, kept) = still_required(&v(&["base-devel", "gdb", "git"]), &req);
+        assert_eq!(going, v(&["base-devel", "git"]));
+        assert_eq!(kept, vec![("gdb".to_string(), v(&["debugedit"]))]);
+    }
+
+    #[test]
+    fn still_required_ignores_requirers_that_go_too() {
+        let req = HashMap::from([
+            ("lib".to_string(), v(&["app"])),
+            ("app".to_string(), v(&[])),
+        ]);
+        let (going, kept) = still_required(&v(&["app", "lib"]), &req);
+        assert_eq!(going, v(&["app", "lib"]));
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn still_required_cascades() {
+        // tool stays (outside needs it), so lib, which tool requires, stays too.
+        let req = HashMap::from([
+            ("tool".to_string(), v(&["outside"])),
+            ("lib".to_string(), v(&["tool"])),
+        ]);
+        let (going, kept) = still_required(&v(&["lib", "tool"]), &req);
+        assert!(going.is_empty());
+        assert_eq!(kept.len(), 2);
     }
 
     #[test]

@@ -19,7 +19,16 @@ case "$1" in
   -Qq|-Qqe) printf '%s\n' $FAKE_INSTALLED ;;
   -Slq) printf '%s\n' $FAKE_AVAILABLE ;;
   -Dk) echo "No database errors have been found!" ;;
-  -R) printf '%s\n' "$*" >> "$FAKE_TRANSACTIONS" ;;
+  -R|-D) printf '%s\n' "$*" >> "$FAKE_TRANSACTIONS" ;;
+  # FAKE_REQUIRED_BY: space-separated pkg=requirer entries.
+  -Qi) shift; [ "$1" = "--" ] && shift
+      for p in "$@"; do
+        req=""
+        for e in $FAKE_REQUIRED_BY; do [ "${e%%=*}" = "$p" ] && req="$req ${e#*=}"; done
+        echo "Name            : $p"
+        echo "Required By     : ${req:-None}"
+        echo
+      done ;;
   --version) echo " .--.   Pacman v9.9.9 - libalpm v1.0.0" ;;
   *) echo "fake pacman: unexpected $*" >&2; exit 99 ;;
 esac
@@ -73,6 +82,10 @@ impl Env {
             .env("FAKE_INSTALLED", installed)
             .env("FAKE_AVAILABLE", available)
             .env("FAKE_TRANSACTIONS", self.dir.join("transactions"))
+            .env(
+                "FAKE_REQUIRED_BY",
+                std::fs::read_to_string(self.dir.join("required_by")).unwrap_or_default(),
+            )
             .env("NO_COLOR", "1")
             .env_remove("SUDO_USER")
             .output()
@@ -164,6 +177,50 @@ fn purge_plan_keeps_shared_and_unmanaged_packages() {
     let uninstall = out.split("to uninstall").nth(1).expect("uninstall section");
     assert!(uninstall.contains('x') && !uninstall.contains("vim") && !uninstall.contains(" y"));
     assert!(out.contains("kept, another active profile needs them (1)"));
+}
+
+#[test]
+fn purge_keeps_packages_that_staying_packages_require() {
+    // The developer profile case: debugedit (pulled in by base-devel) requires gdb.
+    let e = Env::new("purge-required");
+    e.profile("dev", &["base-devel", "gdb", "git"]);
+    e.state("[profiles.dev]\nmanaged = [\"base-devel\", \"gdb\", \"git\"]\n");
+    std::fs::write(e.dir.join("required_by"), "gdb=debugedit").unwrap();
+    let o = e.kiln(
+        &["remove", "dev", "--purge", "--dry-run"],
+        "base-devel gdb git debugedit",
+        "",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("gdb (required by debugedit)"), "{out}");
+    let uninstall = out.split("to uninstall").nth(1).expect("uninstall section");
+    assert!(
+        uninstall.contains("base-devel") && uninstall.contains("git") && !uninstall.contains("gdb")
+    );
+}
+
+#[test]
+fn apply_purge_keeps_dropped_packages_that_others_require() {
+    let e = Env::new("apply-purge-required");
+    // gdb was dropped from the profile, but debugedit still requires it.
+    e.profile("dev", &["git"]);
+    e.state("[profiles.dev]\nmanaged = [\"git\", \"gdb\", \"old\"]\n");
+    std::fs::write(e.dir.join("required_by"), "gdb=debugedit").unwrap();
+    let o = e.kiln(
+        &["apply", "dev", "--purge", "--dry-run"],
+        "git gdb old debugedit",
+        "",
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains("no longer listed; kept, other installed packages require them (1)"),
+        "{out}"
+    );
+    assert!(out.contains("gdb (required by debugedit)"), "{out}");
+    let uninstall = out.split("to uninstall").nth(1).expect("uninstall section");
+    assert!(uninstall.contains("old") && !uninstall.contains("gdb"));
 }
 
 #[test]

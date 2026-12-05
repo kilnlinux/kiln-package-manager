@@ -43,8 +43,10 @@ pub fn apply(arg: &str, purge: bool, dry_run: bool, yes: bool) -> Result<()> {
     let prune = if purge && !dropped.is_empty() {
         let (other_wanted, other_profiles) = others(&initial_state, name)?;
         let installed = pacman::installed()?;
-        let r = plan::remove_plan(name, &dropped, &initial_state, &other_wanted, &installed);
-        Some((r, other_profiles))
+        let mut r = plan::remove_plan(name, &dropped, &initial_state, &other_wanted, &installed);
+        let (remove, required) = plan::still_required(&r.remove, &pacman::required_by(&r.remove)?);
+        r.remove = remove;
+        Some((r, other_profiles, required))
     } else {
         None
     };
@@ -68,7 +70,8 @@ pub fn apply(arg: &str, purge: bool, dry_run: bool, yes: bool) -> Result<()> {
         );
     }
     match &prune {
-        Some((r, _)) => {
+        Some((r, _, required)) => {
+            list_required("   no longer listed; kept", required);
             if !r.shared.is_empty() {
                 println!(
                     "   no longer listed; kept, another active profile needs them ({}):",
@@ -139,14 +142,16 @@ pub fn apply(arg: &str, purge: bool, dry_run: bool, yes: bool) -> Result<()> {
     profile.managed.extend(newly);
     state.save()?;
 
-    if let Some((r, other_profiles)) = prune {
+    if let Some((r, other_profiles, required)) = prune {
         if !r.remove.is_empty() && !pacman::remove(&r.remove, yes)? {
             return crate::fail!(
                 "pacman did not complete; kiln still records the packages {name} no longer lists"
             );
         }
+        let kept: Vec<String> = required.into_iter().map(|(pkg, _)| pkg).collect();
+        pacman::mark_as_deps(&kept)?;
         let mut state = State::load()?;
-        let released: Vec<String> = [r.remove, r.gone, r.shared].concat();
+        let released: Vec<String> = [r.remove, r.gone, r.shared, kept].concat();
         state.release(name, &released, &other_profiles);
         state.save()?;
     }
@@ -188,13 +193,17 @@ pub fn remove(arg: &str, purge: bool, dry_run: bool, yes: bool) -> Result<()> {
     }
 
     let (other_wanted, other_profiles) = others(&state, &name)?;
-    let p = plan::remove_plan(
+    let mut p = plan::remove_plan(
         &name,
         &mine.managed,
         &state,
         &other_wanted,
         &pacman::installed()?,
     );
+    // pacman -R refuses the whole transaction if anything staying installed
+    // still requires one of these: keep those instead.
+    let (remove, required) = plan::still_required(&p.remove, &pacman::required_by(&p.remove)?);
+    p.remove = remove;
 
     if !p.shared.is_empty() {
         println!(
@@ -203,6 +212,7 @@ pub fn remove(arg: &str, purge: bool, dry_run: bool, yes: bool) -> Result<()> {
         );
         ui::list(&p.shared);
     }
+    list_required("   kept", &required);
     if !p.gone.is_empty() {
         println!("   already uninstalled ({}):", p.gone.len());
         ui::list(&p.gone);
@@ -221,6 +231,10 @@ pub fn remove(arg: &str, purge: bool, dry_run: bool, yes: bool) -> Result<()> {
     if !p.remove.is_empty() && !pacman::remove(&p.remove, yes)? {
         return crate::fail!("pacman did not complete; profile {name} is still active");
     }
+    // No longer kiln's: as dependencies, `pacman -Qdt` offers them for removal
+    // once nothing requires them.
+    let kept: Vec<String> = required.into_iter().map(|(pkg, _)| pkg).collect();
+    pacman::mark_as_deps(&kept)?;
     deactivate(&name, &other_profiles)
 }
 
@@ -259,6 +273,22 @@ fn others(state: &State, name: &str) -> Result<Wanted> {
         other_profiles.insert(other.clone(), m.packages.official);
     }
     Ok((other_wanted, other_profiles))
+}
+
+/// "kept, other installed packages require them": `still_required`'s keepers.
+fn list_required(prefix: &str, required: &[(String, Vec<String>)]) {
+    if required.is_empty() {
+        return;
+    }
+    println!(
+        "{prefix}, other installed packages require them ({}):",
+        required.len()
+    );
+    let lines: Vec<String> = required
+        .iter()
+        .map(|(pkg, by)| format!("{pkg} (required by {})", by.join(", ")))
+        .collect();
+    ui::list(&lines);
 }
 
 fn deactivate(name: &str, other_wanted: &BTreeMap<String, Vec<String>>) -> Result<()> {
