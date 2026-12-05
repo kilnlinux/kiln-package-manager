@@ -1,6 +1,6 @@
 # Build from this repository's checked-out source; releases pin that checkout by tag.
 pkgname=kiln
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc='Declarative package profiles for Kiln Linux, on top of pacman'
 arch=('x86_64')
